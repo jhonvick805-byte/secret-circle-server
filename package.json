@@ -1,0 +1,16 @@
+{
+    "dependencies": {
+        "ws": "^8.18.0"
+    },
+    "description": "Free Render relay server for Jhon's Secret Circle app. Friend requests, presence and opaque E2EE relay; never stores keys or message content.",
+    "engines": {
+        "node": "20.x"
+    },
+    "license": "MIT",
+    "main": "server.js",
+    "name": "secret-circle-server",
+    "scripts": {
+        "start": "node server.js"
+    },
+    "version": "1.0.0"
+}

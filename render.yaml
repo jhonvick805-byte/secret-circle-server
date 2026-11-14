@@ -1,0 +1,11 @@
+# Render free web service for the Secret Circle relay server.
+services:
+  - type: web
+    name: secret-circle-server
+    env: node
+    plan: free
+    buildCommand: npm install
+    startCommand: npm start
+    envVars:
+      - key: NODE_VERSION
+        value: "20"
