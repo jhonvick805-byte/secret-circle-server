@@ -24,6 +24,7 @@ const MAX_QUEUE = 100;
 
 const users = new Map(); // username -> user record
 const byCode = new Map(); // 6-digit invite code -> username
+const pendingByCode = new Map(); // code -> [{fromUsername, from, ts}] requests for codes whose owner has not connected since server start (offline queue)
 let reports = 0;
 
 function log(...args) {
@@ -116,8 +117,42 @@ function handleMessage(user, data) {
       if (!user.username || !user.code) {
         return send(user, { type: 'error', message: 'hello needs username and code' });
       }
-      if (!byCode.has(user.code)) byCode.set(user.code, user.username);
+      const codeOwner = byCode.get(user.code);
+      if (codeOwner && codeOwner !== user.username) {
+        const ownerRec = users.get(codeOwner);
+        if (ownerRec && isOnline(ownerRec)) {
+          // Rare 6-digit collision with a live user: assign a fresh code.
+          let fresh = user.code;
+          while (byCode.has(fresh)) fresh = String(100000 + Math.floor(Math.random() * 900000));
+          user.code = fresh;
+          send(user, { type: 'code_assigned', code: fresh });
+          log(`code collision: @${user.username} reassigned code ${fresh}`);
+        }
+        // Owner offline: latest hello claims the code (their app shows this code).
+      }
+      byCode.set(user.code, user.username);
       log(`hello: ${user.nickname} (@${user.username}, code ${user.code})`);
+      // Offline queue: requests sent to this code before owner ever connected.
+      const queuedReqs = pendingByCode.get(user.code) || [];
+      if (queuedReqs.length) {
+        pendingByCode.delete(user.code);
+        for (const q of queuedReqs) {
+          if (q.fromUsername === user.username || user.friends.has(q.fromUsername)) continue;
+          user.pendingIn.add(q.fromUsername);
+          const sender = users.get(q.fromUsername);
+          if (sender) sender.pendingOut.add(user.username);
+          send(user, { type: 'friend_request', from: q.from });
+          log(`queued friend_request delivered: @${q.fromUsername} -> @${user.username}`);
+        }
+      }
+      // Re-send still-pending incoming requests on every reconnect so the
+      // Requests section always shows them (client dedupes by username).
+      for (const name of user.pendingIn) {
+        const sender = users.get(name);
+        if (sender && !queuedReqs.some(q => q.fromUsername === name)) {
+          send(user, { type: 'friend_request', from: { nickname: sender.nickname, username: sender.username, code: sender.code } });
+        }
+      }
       // Tell the newcomer which friends are online right now.
       for (const name of user.friends) {
         const friend = users.get(name);
@@ -142,7 +177,20 @@ function handleMessage(user, data) {
       if (code === user.code) return fail('self');
       const targetName = byCode.get(code);
       const target = targetName ? users.get(targetName) : null;
-      if (!target) return fail('unknown-code');
+      if (!target) {
+        // Owner has not connected since server start (offline / server
+        // restarted): queue by code, deliver on their next hello.
+        if (!/^\d{6}$/.test(code)) return fail('unknown-code');
+        const list = pendingByCode.get(code) || [];
+        if (list.some(q => q.fromUsername === user.username)) return fail('already-requested');
+        if (list.length >= 20) return fail('queue-full');
+        list.push({ fromUsername: user.username, ts: Date.now(),
+          from: { nickname: user.nickname, username: user.username, code: user.code } });
+        pendingByCode.set(code, list);
+        send(user, { type: 'request_result', ok: true, queued: true });
+        log(`friend_request queued for offline code ${code}: @${user.username}`);
+        return;
+      }
       if (user.friends.has(target.username)) return fail('already-friends');
       if (user.friends.size >= MAX_FRIENDS) return fail('circle-full');
       if (target.pendingIn.has(user.username)) return fail('already-requested');
@@ -172,6 +220,11 @@ function handleMessage(user, data) {
       friend.online = true;
       friend.lastSeen = null;
       deliverTo(requester, { type: 'friend_added', friend });
+      // Accepter must ALSO get the requester in their friends list.
+      const requesterInfo = publicInfo(requester);
+      requesterInfo.online = isOnline(requester);
+      requesterInfo.lastSeen = isOnline(requester) ? null : requester.lastSeen;
+      send(user, { type: 'friend_added', friend: requesterInfo });
       // The accepter also learns whether the requester is online.
       send(user, {
         type: 'presence',
@@ -285,7 +338,7 @@ const server = http.createServer((req, res) => {
     let online = 0;
     for (const u of users.values()) if (isOnline(u)) online += 1;
     res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ status: 'ok', online, users: users.size, reports, version: 2, features: ['chat', 'calls', 'screen-share', 'watch-together', 'group-5'] }));
+    res.end(JSON.stringify({ status: 'ok', online, users: users.size, reports, version: 3, features: ['chat', 'calls', 'screen-share', 'watch-together', 'group-5'] }));
   } else {
     res.writeHead(404);
     res.end('not found');
