@@ -216,6 +216,36 @@ function handleMessage(user, data) {
       break;
     }
 
+    case 'call_invite':
+    case 'call_accept':
+    case 'call_decline':
+    case 'call_end':
+    case 'call_busy':
+    case 'rtc':
+    case 'watch': {
+      // WebRTC signaling + Watch Together sync relay between
+      // friends. SDP/ICE payloads are opaque (DTLS-SRTP keeps
+      // the actual call media end-to-end encrypted; it never
+      // passes through this server). Call frames are live-only:
+      // never queued, a stale offer is useless.
+      const to = String(msg.to || '');
+      if (!user.friends.has(to)) return;
+      const peer = users.get(to);
+      if (!peer || !isOnline(peer)) {
+        if (msg.type === 'call_invite') {
+          send(user, { type: 'call_unreachable', to, callId: msg.callId || null });
+        }
+        return;
+      }
+      const out = { ...msg, type: msg.type, from: user.username };
+      delete out.to;
+      send(peer, out);
+      if (msg.type === 'call_invite') {
+        log(`call_invite: @${user.username} -> @${to} (${String(msg.kind || 'call')})`);
+      }
+      break;
+    }
+
     case 'key':
     case 'msg':
     case 'read':
@@ -255,7 +285,7 @@ const server = http.createServer((req, res) => {
     let online = 0;
     for (const u of users.values()) if (isOnline(u)) online += 1;
     res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ status: 'ok', online, users: users.size, reports }));
+    res.end(JSON.stringify({ status: 'ok', online, users: users.size, reports, version: 2, features: ['chat', 'calls', 'screen-share', 'watch-together', 'group-5'] }));
   } else {
     res.writeHead(404);
     res.end('not found');
