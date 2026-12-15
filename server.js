@@ -191,6 +191,7 @@ function handleMessage(user, data) {
           const sender = users.get(q.fromUsername);
           if (sender) sender.pendingOut.add(user.username);
           send(user, { type: 'friend_request', from: q.from });
+          if (sender && isOnline(sender)) send(sender, { type: 'request_delivered', code: user.code, nickname: user.nickname });
           log(`queued friend_request delivered: @${q.fromUsername} -> @${user.username}`);
         }
       }
@@ -216,12 +217,16 @@ function handleMessage(user, data) {
       }
       broadcastPresence(user, true);
       flushQueue(user);
+      // Client sirf is ack ke baad khud ko Online samjhe — pehle hello
+      // ka koi jawab nahi tha, app Online dikhati thi jabke server par
+      // code register hua hi nahi hota tha.
+      send(user, { type: 'hello_ack', code: user.code, username: user.username });
       break;
     }
 
     case 'friend_request': {
       // { code } only — the sender is inferred from the session.
-      const code = String(msg.code || '');
+      const code = String(msg.code || '').replace(/\D/g, '');
       const fail = (reason) => send(user, { type: 'request_result', ok: false, reason });
       if (code === user.code) return fail('self');
       const targetName = byCode.get(code);
@@ -236,7 +241,9 @@ function handleMessage(user, data) {
         list.push({ fromUsername: user.username, ts: Date.now(),
           from: { nickname: user.nickname, username: user.username, code: user.code } });
         pendingByCode.set(code, list);
-        send(user, { type: 'request_result', ok: true, queued: true });
+        // Sach batao: ye code server ne restart ke baad dekha hi nahi.
+        // Code ghalat ho ya dost ne app kholi hi na ho — dono mumkin hain.
+        send(user, { type: 'request_result', ok: true, queued: true, status: 'queued-unknown', code });
         log(`friend_request queued for offline code ${code}: @${user.username}`);
         return;
       }
@@ -252,18 +259,23 @@ function handleMessage(user, data) {
       if (target.pendingIn.has(user.username)) {
         // Nudge the target again — the first delivery may have been
         // missed while their app was in the background.
+        const wasOnline = isOnline(target);
         deliverTo(target, { type: 'friend_request',
           from: { nickname: user.nickname, username: user.username, code: user.code } });
-        send(user, { type: 'request_result', ok: true, already: true });
+        send(user, { type: 'request_result', ok: true, already: true,
+          status: wasOnline ? 'delivered' : 'queued-offline', nickname: target.nickname, code });
         return;
       }
       target.pendingIn.add(user.username);
       user.pendingOut.add(target.username);
+      const targetOnline = isOnline(target);
       deliverTo(target, {
         type: 'friend_request',
         from: { nickname: user.nickname, username: user.username, code: user.code },
       });
-      send(user, { type: 'request_result', ok: true });
+      send(user, { type: 'request_result', ok: true,
+        status: targetOnline ? 'delivered' : 'queued-offline',
+        nickname: target.nickname, code });
       log(`friend_request: @${user.username} -> @${target.username}`);
       break;
     }
@@ -433,7 +445,7 @@ const server = http.createServer((req, res) => {
     let online = 0;
     for (const u of users.values()) if (isOnline(u)) online += 1;
     res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ status: 'ok', online, users: users.size, reports, version: 5, features: ['web', 'chat', 'calls', 'screen-share', 'watch-together', 'group-5'] }));
+    res.end(JSON.stringify({ status: 'ok', online, users: users.size, reports, version: 6, features: ['web', 'chat', 'calls', 'screen-share', 'watch-together', 'group-5'] }));
   } else if (req.url === '/' || req.url === '/index.html') {
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-cache' });
     res.end(indexHtml());
@@ -461,7 +473,10 @@ wss.on('connection', (ws) => {
     declaredFriends: new Set(),
   };
 
+  user.alive = true;
+  ws.on('pong', () => { user.alive = true; });
   ws.on('message', (data) => {
+    user.alive = true;
     // First frame must be hello (it carries the identity).
     if (!user.username) {
       let first;
@@ -502,6 +517,17 @@ wss.on('connection', (ws) => {
 
   ws.on('error', () => { /* socket closed; handled by 'close' */ });
 });
+
+// Dead sockets saaf karo taake presence sach dikhaye (background mein
+// mari hui app Online na lage).
+setInterval(() => {
+  for (const u of users.values()) {
+    if (!u.ws || u.ws.readyState !== 1) continue;
+    if (u.alive === false) { try { u.ws.terminate(); } catch {} continue; }
+    u.alive = false;
+    try { u.ws.ping(); } catch {}
+  }
+}, 30000);
 
 server.listen(PORT, () => {
   log(`Secret Circle relay listening on port ${PORT}`);

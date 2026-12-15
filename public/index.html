@@ -185,7 +185,7 @@ async function connect(){
   const myWs=ws;
   const to=setTimeout(()=>{if(myWs.readyState!==1){try{myWs.close();}catch(e){}}},20000);
   ws.onopen=()=>{
-    clearTimeout(to);wsOpen=true;reconnectMs=1000;setStatus('Online',true);
+    clearTimeout(to);wsOpen=true;reconnectMs=1000;setStatus('Connect ho gaya — register ho raha hai…',false);
     ws.send(JSON.stringify({type:'hello',nickname:me.nickname,username:me.username,code:me.code,
       pub:myKeys.pubB64,pubRaw:myKeys.pubRawB64,
       friends:Object.keys(friends),pendingOutCodes}));
@@ -387,8 +387,10 @@ async function handle(m){
   window.__sc.frames.push(m.type);
   switch(m.type){
     case 'code_assigned':me.code=m.code;localStorage.setItem('sc_me',JSON.stringify(me));renderMe();toast('Naya code mila: '+m.code);break;
+    case 'hello_ack':setStatus('Online — code '+m.code+' register ho gaya',true);window.__sc.helloAck=m;break;
+    case 'request_delivered':$('reqResult').textContent='Request '+(m.nickname||'dost')+' tak pohanch gayi — accept ka intezaar karein.';toast('Request pohanch gayi');break;
     case 'request_result':
-      $('reqResult').textContent=m.ok?(m.queued?'Request bhej di — dost online aate hi mil jayegi.':'Request bhej di!')
+      $('reqResult').textContent=m.ok?(m.status==='delivered'?'Request '+(m.nickname||'dost')+' tak pohanch gayi — accept ka intezaar karein.':m.status==='queued-offline'?'Dost ('+(m.nickname||'')+') abhi offline hai — app khulte hi request mil jayegi.':m.queued?'Ye code server par abhi register nahi hua — dost ko pehle app/web khol kar Online karne ko kahein, aur code dobara check karein. Request queue mein hai.':'Request bhej di!')
         :'Request nahi gayi: '+({self:'ye aap ka apna code hai','already-friends':'pehle se dost hain',
           'already-requested':'request pehle se bheji hui hai','unknown-code':'code ghalat hai','circle-full':'circle full hai'}[m.reason]||m.reason);
       window.__sc.lastRequestResult=m;break;
