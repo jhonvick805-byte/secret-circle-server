@@ -25,7 +25,13 @@ const MAX_QUEUE = 100;
 const users = new Map(); // username -> user record
 const byCode = new Map(); // 6-digit invite code -> username
 const pendingByCode = new Map(); // code -> [{fromUsername, from, ts}] requests for codes whose owner has not connected since server start (offline queue)
+// Decline tombstones: requesterUsername -> Map(declinerUsername -> ts).
+// A declined request must not resurrect from the requester's stale
+// pendingOutCodes re-sync on reconnect; a FRESH explicit friend_request
+// clears the tombstone (people may legitimately ask again later).
+const declinedBy = new Map();
 let reports = 0;
+const VERSION = 7;
 
 function log(...args) {
   // Only connection / friend-request / report-count events.
@@ -60,7 +66,7 @@ function deliverTo(user, obj, fromUsername) {
     send(user, obj);
     return true;
   }
-  if (obj.type === 'typing') return false;
+  if (obj.type === 'typing' || obj.type === 'presence') return false; // live-only, never queued (stale presence lied)
   if (user.queue.length < MAX_QUEUE) user.queue.push({ obj, fromUsername: fromUsername || null });
   return false;
 }
@@ -76,7 +82,17 @@ function flushQueue(user) {
     if (obj.type === 'msg' && entry.fromUsername) {
       const sender = users.get(entry.fromUsername);
       if (sender && isOnline(sender)) {
-        send(sender, { type: 'delivered', to: user.username, id: obj.id });
+        // `from` = who received it (Android keys ticks by `from`);
+        // `to` kept for older clients.
+        send(sender, { type: 'delivered', from: user.username, to: user.username, id: obj.id });
+      }
+    }
+    if (obj.type === 'friend_request' && entry.fromUsername) {
+      // Offline-queued request finally landed: tell the sender, same as
+      // the pendingByCode path (previously only that path notified).
+      const sender = users.get(entry.fromUsername);
+      if (sender && isOnline(sender)) {
+        send(sender, { type: 'request_delivered', code: user.code, nickname: user.nickname });
       }
     }
   }
@@ -91,7 +107,9 @@ function broadcastPresence(user, online) {
   };
   for (const name of user.friends) {
     const friend = users.get(name);
-    if (friend) deliverTo(friend, { ...frame });
+    // Presence is live-only: queueing it delivered stale online/offline
+    // states minutes later. Offline friends get fresh presence on hello.
+    if (friend && isOnline(friend)) send(friend, { ...frame });
   }
 }
 
@@ -106,17 +124,24 @@ function handleMessage(user, data) {
 
   switch (msg.type) {
     case 'hello': {
-      // { nickname, username, code, pub, pubRaw } — no ack is
-      // handled by the client; registration happens from this
-      // frame alone.
+      // { nickname, username, code, pub, pubRaw, friends, pendingOutCodes }
+      // Validate shapes strictly: identity is unauthenticated by design
+      // (friends-only, invite code is the gate), so at minimum reject
+      // malformed/oversized fields instead of trusting them blindly.
+      const username = String(msg.username || '');
+      const code = String(msg.code || '');
+      if (!/^[A-Za-z0-9_]{3,30}$/.test(username) || !/^\d{6}$/.test(code)) {
+        return send(user, { type: 'error', message: 'hello needs valid username and 6-digit code' });
+      }
+      if ((msg.pub != null && (typeof msg.pub !== 'string' || msg.pub.length > 512)) ||
+          (msg.pubRaw != null && (typeof msg.pubRaw !== 'string' || msg.pubRaw.length > 512))) {
+        return send(user, { type: 'error', message: 'hello pub key malformed' });
+      }
       user.nickname = String(msg.nickname || 'Friend').slice(0, 30) || 'Friend';
-      user.username = String(msg.username || '').slice(0, 30);
-      user.code = String(msg.code || '').slice(0, 6);
+      user.username = username;
+      user.code = code;
       user.pub = msg.pub || null;
       user.pubRaw = msg.pubRaw || null;
-      if (!user.username || !user.code) {
-        return send(user, { type: 'error', message: 'hello needs username and code' });
-      }
       const codeOwner = byCode.get(user.code);
       if (codeOwner && codeOwner !== user.username) {
         const ownerRec = users.get(codeOwner);
@@ -137,7 +162,8 @@ function handleMessage(user, data) {
       // they have stored locally and the server rebuilds from that.
       // Without this, an accept after a restart was silently dropped
       // (pendingIn was empty) and the accepter's screen stayed stuck.
-      user.declaredFriends = new Set(Array.isArray(msg.friends) ? msg.friends.map(String) : []);
+      user.declaredFriends = new Set(Array.isArray(msg.friends)
+        ? msg.friends.slice(0, 50).map(String).filter(n => /^[A-Za-z0-9_]{3,30}$/.test(n)) : []);
       for (const name of user.declaredFriends) {
         const other = users.get(name);
         if (other && other !== user &&
@@ -151,7 +177,8 @@ function handleMessage(user, data) {
       }
       // Outgoing requests the client still waits on (by code): restore
       // pendingIn on the target and nudge them with the request again.
-      const outCodes = Array.isArray(msg.pendingOutCodes) ? msg.pendingOutCodes.map(String) : [];
+      const outCodes = Array.isArray(msg.pendingOutCodes)
+        ? msg.pendingOutCodes.slice(0, 20).map(String).filter(c => /^\d{6}$/.test(c)) : [];
       for (const code of outCodes) {
         if (code === user.code) continue;
         const targetName = byCode.get(code);
@@ -173,11 +200,19 @@ function handleMessage(user, data) {
           send(user, { type: 'friend_added', friend: info });
           continue;
         }
+        const tomb = declinedBy.get(user.username);
+        if (tomb && tomb.has(target.username)) {
+          // Declined earlier: do not resurrect from stale re-sync.
+          // Tell the requester so it drops the code locally.
+          send(user, { type: 'request_declined', username: target.username, code: target.code });
+          continue;
+        }
         if (!target.pendingIn.has(user.username)) {
           target.pendingIn.add(user.username);
           user.pendingOut.add(target.username);
-          deliverTo(target, { type: 'friend_request',
-            from: { nickname: user.nickname, username: user.username, code: user.code } });
+          const landed = deliverTo(target, { type: 'friend_request',
+            from: { nickname: user.nickname, username: user.username, code: user.code } }, user.username);
+          if (landed) send(user, { type: 'request_delivered', code: target.code, nickname: target.nickname });
           log(`pendingOut re-sync: @${user.username} -> @${target.username}`);
         }
       }
@@ -226,6 +261,13 @@ function handleMessage(user, data) {
 
     case 'friend_request': {
       // { code } only — the sender is inferred from the session.
+      // Rate limit: 6-digit codes are enumerable, so cap attempts.
+      const nowMs = Date.now();
+      user.reqTimes = (user.reqTimes || []).filter(t => nowMs - t < 60000);
+      if (user.reqTimes.length >= 10) {
+        return send(user, { type: 'request_result', ok: false, reason: 'rate-limited' });
+      }
+      user.reqTimes.push(nowMs);
       const code = String(msg.code || '').replace(/\D/g, '');
       const fail = (reason) => send(user, { type: 'request_result', ok: false, reason });
       if (code === user.code) return fail('self');
@@ -261,18 +303,21 @@ function handleMessage(user, data) {
         // missed while their app was in the background.
         const wasOnline = isOnline(target);
         deliverTo(target, { type: 'friend_request',
-          from: { nickname: user.nickname, username: user.username, code: user.code } });
+          from: { nickname: user.nickname, username: user.username, code: user.code } }, user.username);
         send(user, { type: 'request_result', ok: true, already: true,
           status: wasOnline ? 'delivered' : 'queued-offline', nickname: target.nickname, code });
         return;
       }
+      // Fresh explicit request: clear any decline tombstone for this pair.
+      const tomb2 = declinedBy.get(user.username);
+      if (tomb2) tomb2.delete(target.username);
       target.pendingIn.add(user.username);
       user.pendingOut.add(target.username);
       const targetOnline = isOnline(target);
       deliverTo(target, {
         type: 'friend_request',
         from: { nickname: user.nickname, username: user.username, code: user.code },
-      });
+      }, user.username);
       send(user, { type: 'request_result', ok: true,
         status: targetOnline ? 'delivered' : 'queued-offline',
         nickname: target.nickname, code });
@@ -341,6 +386,14 @@ function handleMessage(user, data) {
       const requester = users.get(requesterName);
       user.pendingIn.delete(requesterName);
       if (requester) requester.pendingOut.delete(user.username);
+      // Tombstone so the requester's reconnect re-sync cannot resurrect it.
+      if (!declinedBy.has(requesterName)) declinedBy.set(requesterName, new Map());
+      declinedBy.get(requesterName).set(user.username, Date.now());
+      // Tell the requester (previously silent: they waited forever and
+      // the request came back on every reconnect). Queued if offline.
+      if (requester) {
+        deliverTo(requester, { type: 'request_declined', username: user.username, code: user.code });
+      }
       send(user, { type: 'decline_result', ok: true, username: requesterName });
       log(`decline_request: @${user.username} declined @${requesterName}`);
       break;
@@ -387,11 +440,21 @@ function handleMessage(user, data) {
       const peer = users.get(to);
       if (!peer || !isOnline(peer)) {
         if (msg.type === 'call_invite') {
-          send(user, { type: 'call_unreachable', to, callId: msg.callId || null });
+          // `from` = the unreachable peer (Android keys call state by
+          // `from`; without it the caller rang forever). `to` kept.
+          send(user, { type: 'call_unreachable', from: to, to, callId: msg.callId || null });
         }
         return;
       }
       const out = { ...msg, type: msg.type, from: user.username };
+      if (msg.type === 'watch') {
+        // Schema unify: web sends time (seconds), Android pos (ms).
+        // Always relay BOTH so either client can read either field.
+        const posMs = typeof msg.pos === 'number' ? msg.pos
+          : typeof msg.time === 'number' ? Math.round(msg.time * 1000) : 0;
+        out.pos = posMs;
+        out.time = posMs / 1000;
+      }
       delete out.to;
       send(peer, out);
       if (msg.type === 'call_invite') {
@@ -423,7 +486,7 @@ function handleMessage(user, data) {
       if (msg.type === 'msg' && delivered) {
         // The client never sends `delivered` itself — the server
         // synthesises it when the message reaches the peer.
-        send(user, { type: 'delivered', to, id: msg.id });
+        send(user, { type: 'delivered', from: to, to, id: msg.id });
       }
       break;
     }
@@ -440,22 +503,34 @@ function indexHtml() {
   try { return fs.readFileSync(path.join(__dirname, 'public', 'index.html'), 'utf8'); } catch { return ''; }
 }
 
+const SECURITY_HEADERS = {
+  'Strict-Transport-Security': 'max-age=31536000; includeSubDomains',
+  'X-Content-Type-Options': 'nosniff',
+  'X-Frame-Options': 'DENY',
+  'Referrer-Policy': 'no-referrer',
+  'Permissions-Policy': 'camera=(self), microphone=(self), display-capture=(self), geolocation=()',
+  // Inline script/style is the single-file web app; everything else locked.
+  'Content-Security-Policy': "default-src 'self'; script-src 'self' 'unsafe-inline'; " +
+    "style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; " +
+    "connect-src 'self' ws: wss:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'",
+};
 const server = http.createServer((req, res) => {
   if (req.url === '/health') {
     let online = 0;
     for (const u of users.values()) if (isOnline(u)) online += 1;
-    res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ status: 'ok', online, users: users.size, reports, version: 6, features: ['web', 'chat', 'calls', 'screen-share', 'watch-together', 'group-5'] }));
+    res.writeHead(200, { 'Content-Type': 'application/json', ...SECURITY_HEADERS });
+    res.end(JSON.stringify({ status: 'ok', online, users: users.size, reports, version: VERSION, features: ['web', 'chat', 'calls', 'screen-share', 'watch-together', 'group-5'] }));
   } else if (req.url === '/' || req.url === '/index.html') {
-    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-cache' });
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-cache', ...SECURITY_HEADERS });
     res.end(indexHtml());
   } else {
-    res.writeHead(404);
+    res.writeHead(404, SECURITY_HEADERS);
     res.end('not found');
   }
 });
 
-const wss = new WebSocketServer({ server });
+// 64KB frame cap: SDP/ICE/chat frames are a few KB; anything bigger is abuse.
+const wss = new WebSocketServer({ server, maxPayload: 64 * 1024 });
 
 wss.on('connection', (ws) => {
   const user = {
@@ -509,6 +584,10 @@ wss.on('connection', (ws) => {
 
   ws.on('close', () => {
     if (!user.username) return;
+    // Reconnect race: if a NEWER socket already replaced this record,
+    // this stale close must not mark the user offline / broadcast false
+    // presence (that made live users look offline to friends).
+    if (users.get(user.username) !== user) return;
     user.ws = null;
     user.lastSeen = Date.now();
     broadcastPresence(user, false);

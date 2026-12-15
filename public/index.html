@@ -61,6 +61,10 @@
       <h2>Requests <span id="reqBadge" class="badge" style="display:none">0</span></h2>
       <div id="requests"><p class="muted">Koi request nahi. Jab koi aap ka code likh kar request bhejega, yahan Accept / Decline ke saath nazar ayegi.</p></div>
     </div>
+    <div class="card" id="outgoingCard" style="display:none">
+      <h2>Bheji Hui Requests</h2>
+      <div id="outgoing"></div>
+    </div>
     <div class="card">
       <h2>Mere Dost</h2>
       <div id="friends"><p class="muted">Abhi koi dost nahi.</p></div>
@@ -114,12 +118,20 @@ const $=id=>document.getElementById(id);
 const b64=buf=>btoa(String.fromCharCode(...new Uint8Array(buf)));
 const unb64=s=>Uint8Array.from(atob(s),c=>c.charCodeAt(0)).buffer;
 function toast(t){const e=$('toast');e.textContent=t;e.style.display='block';setTimeout(()=>e.style.display='none',3500);}
+// Internal state/telemetry. Exposed as window.__sc ONLY with ?sc_test=1
+// (automated verification); never in normal use.
+const SC={online:false,me:()=>me,requests:[],friends:[],frames:[],messages:[],sentMessages:[],
+  delivered:[],reads:[],incoming:null,call:null,peerStates:{},remoteTracks:{},
+  watchLog:[],watchSent:[],sharing:false,lastRequestResult:null,errors:[],
+  setWatchPeer:u=>{watchPeer=u;},getCall:()=>call};
+if(new URLSearchParams(location.search).get('sc_test')==='1')window.__sc=SC;
+const randHex=n=>[...crypto.getRandomValues(new Uint8Array(n))].map(b=>b.toString(16).padStart(2,'0')).join('');
 
 // ---------- identity ----------
 let me=JSON.parse(localStorage.getItem('sc_me')||'null');
 if(!me){
-  me={nickname:'Dost',username:'u'+Math.random().toString(36).slice(2,10),
-      code:String(100000+Math.floor(Math.random()*900000))};
+  me={nickname:'Dost',username:'u'+randHex(6),
+      code:String(100000+(crypto.getRandomValues(new Uint32Array(1))[0]%900000))};
   localStorage.setItem('sc_me',JSON.stringify(me));
 }
 let friends=JSON.parse(localStorage.getItem('sc_friends')||'{}'); // username -> {nickname,code,pub,online}
@@ -169,6 +181,14 @@ async function decryptFrom(peerPubB64,ivB64,ctB64){
   return new TextDecoder().decode(pt);
 }
 
+async function safetyNumber(peerPubB64){
+  if(!peerPubB64||!myKeys)return '';
+  const pair=[myKeys.pubB64,peerPubB64].sort().join('|');
+  const h=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(pair));
+  const hex=[...new Uint8Array(h)].map(b=>b.toString(16).padStart(2,'0')).join('');
+  const digits=hex.split('').map(c=>parseInt(c,16)%10).join('');
+  return digits.slice(0,30).replace(/(\d{5})(?=\d)/g,'$1 ');
+}
 // ---------- signaling ----------
 let ws=null,wsOpen=false,reconnectMs=1000;
 const sendQueue=[];
@@ -190,12 +210,12 @@ async function connect(){
       pub:myKeys.pubB64,pubRaw:myKeys.pubRawB64,
       friends:Object.keys(friends),pendingOutCodes}));
     while(sendQueue.length)ws.send(sendQueue.shift());
-    window.__sc.online=true;
+    SC.online=true;
   };
   ws.onmessage=ev=>{try{handle(JSON.parse(ev.data));}catch(e){console.error(e);}};
   ws.onclose=()=>{
     if(ws!==myWs)return;
-    wsOpen=false;window.__sc.online=false;
+    wsOpen=false;SC.online=false;
     setStatus('Connection toot gaya — dobara connect ho raha hai…',false);
     setTimeout(connect,reconnectMs);reconnectMs=Math.min(30000,reconnectMs*2);
   };
@@ -230,7 +250,18 @@ function renderRequests(){
     dec.onclick=()=>{send({type:'decline_request',username:u});delete requests[u];saveRequests();renderRequests();};
     d.append(a,dec);$('requests').append(d);
   }
-  window.__sc.requests=Object.keys(requests);
+  SC.requests=Object.keys(requests);
+}
+function renderOutgoing(){
+  $('outgoingCard').style.display=pendingOutCodes.length?'block':'none';
+  $('outgoing').innerHTML='';
+  for(const code of pendingOutCodes){
+    const d=document.createElement('div');d.className='req';
+    const t=document.createElement('span');t.textContent='Code '+code+' — accept ka intezaar hai';
+    const b=document.createElement('button');b.className='ghost';b.textContent='Cancel';
+    b.onclick=()=>{pendingOutCodes=pendingOutCodes.filter(c=>c!==code);savePendingOut();renderOutgoing();renderOutgoing();};
+    d.append(t,b);$('outgoing').append(d);
+  }
 }
 function renderFriends(){
   const list=Object.entries(friends);
@@ -243,17 +274,25 @@ function renderFriends(){
     const st=document.createElement('span');st.className='muted';st.textContent=f.online?'online':'offline';
     d.append(chk,dot,name,st);
     const mk=(label,fn)=>{const b=document.createElement('button');b.className='ghost';b.textContent=label;b.onclick=fn;d.append(b);return b;};
-    mk('💬 Chat',()=>{activeChat=u;$('chatWith').textContent='— '+f.nickname;$('chatLog').innerHTML='';});
+    mk('💬 Chat',async()=>{activeChat=u;$('chatWith').textContent='— '+f.nickname;$('chatLog').innerHTML='';
+      const sn=await safetyNumber(f.pub);
+      if(sn&&activeChat===u)$('chatWith').textContent='— '+f.nickname+' · safety: '+sn;});
     mk('📞 Audio',()=>startCall([u],'audio'));
     mk('🎥 Video',()=>startCall([u],'video'));
     mk('🖥 Screen',()=>startCall([u],'screen'));
     mk('🎬 Watch',()=>startCall([u],'watch'));
+    if(f.pendingPub)mk('⚠️ Nayi key qabool karein',()=>{
+      if(confirm('Safety number dost se mila liya hai? Nayi key qabool karne se purani chat decrypt nahi hogi.')){
+        friends[u].pub=friends[u].pendingPub;delete friends[u].pendingPub;saveFriends();renderFriends();
+        toast('Nayi key qabool ho gayi');
+      }});
     $('friends').append(d);
   }
-  window.__sc.friends=Object.keys(friends);
+  SC.friends=Object.keys(friends);
 }
-function addMsg(text,mine,meta){
+function addMsg(text,mine,meta,id){
   const d=document.createElement('div');d.className='msg'+(mine?' me':'');
+  if(id)d.dataset.mid=id;
   d.textContent=text;
   if(meta){const s=document.createElement('small');s.textContent=meta;d.append(s);}
   $('chatLog').append(d);$('chatLog').scrollTop=1e9;
@@ -264,7 +303,7 @@ const ICE={iceServers:[{urls:'stun:stun.l.google.com:19302'},{urls:'stun:stun1.l
   {urls:['turn:openrelay.metered.ca:80','turn:openrelay.metered.ca:443','turn:openrelay.metered.ca:443?transport=tcp'],
    username:'openrelayproject',credential:'openrelayproject'}]};
 let call=null; // {callId,kind,participants:[],peers:{u:pc},localStream,state}
-let incoming=null;
+let incoming=null,incomingTimer=null;
 function videoBox(id,label,stream,muted){
   let wrap=document.getElementById('vb-'+id);
   if(!wrap){wrap=document.createElement('div');wrap.id='vb-'+id;
@@ -295,32 +334,54 @@ function createPeer(u){
   pc.ontrack=e=>{
     const stream=e.streams[0]||new MediaStream([e.track]);
     videoBox(u,(friends[u]?friends[u].nickname:u),stream,false);
-    window.__sc.remoteTracks[u]=(window.__sc.remoteTracks[u]||[]).concat(e.track.kind);
+    SC.remoteTracks[u]=(SC.remoteTracks[u]||[]).concat(e.track.kind);
+  };
+  pc.oniceconnectionstatechange=()=>{
+    const st=pc.iceConnectionState;
+    if(st==='failed'||st==='disconnected'){
+      clearTimeout(pc._iceTimer);
+      pc._iceTimer=setTimeout(()=>{
+        if(!call||!call.peers[u])return;
+        if(pc.iceConnectionState==='connected'||pc.iceConnectionState==='completed')return;
+        pc._iceRestarts=(pc._iceRestarts||0)+1;
+        if(pc._iceRestarts>3)return;
+        if(call.kind!=='group'||isOfferer(u))offerTo(u,true);
+        else send({type:'rtc',to:u,callId:call.callId,data:{type:'offer_request',iceRestart:true}});
+      },st==='failed'?500:5000);
+    }
+    if(st==='connected'||st==='completed')pc._iceRestarts=0;
   };
   pc.onconnectionstatechange=()=>{
-    window.__sc.peerStates[u]=pc.connectionState;
-    $('callState').textContent=Object.entries(window.__sc.peerStates).map(([k,v])=>(friends[k]?friends[k].nickname:k)+': '+v).join(' · ');
+    SC.peerStates[u]=pc.connectionState;
+    $('callState').textContent=Object.entries(SC.peerStates).map(([k,v])=>(friends[k]?friends[k].nickname:k)+': '+v).join(' · ');
   };
   return pc;
 }
 const isOfferer=u=>me.username<u;
-async function offerTo(u){
+async function offerTo(u,iceRestart){
   const pc=call.peers[u]||createPeer(u);
-  if(pc._makingOffer||pc.localDescription||pc.signalingState!=='stable')return;
+  // Guard = stable + not already making an offer ONLY. The old
+  // localDescription!=null check permanently blocked renegotiation
+  // (audio->screen, group dead-pair recovery, ICE restart).
+  if(pc._makingOffer||pc.signalingState!=='stable')return;
   pc._makingOffer=true;
-  const offer=await pc.createOffer();
-  await pc.setLocalDescription(offer);
-  send({type:'rtc',to:u,callId:call.callId,data:{type:'offer',sdp:offer.sdp}});
-  pc._makingOffer=false;
+  try{
+    if(iceRestart&&pc.restartIce)pc.restartIce();
+    const offer=await pc.createOffer(iceRestart?{iceRestart:true}:{});
+    await pc.setLocalDescription(offer);
+    send({type:'rtc',to:u,callId:call.callId,data:{type:'offer',sdp:offer.sdp}});
+  }catch(e){SC.errors.push('offerTo '+u+': '+e.message);}
+  finally{pc._makingOffer=false;}
 }
 async function startCall(participants,kind){
   if(call){toast('Pehle wali call khatam karein');return;}
   if(participants.length>4){toast('Group max 5 banday (aap + 4)');return;}
   let stream;
-  try{stream=await getLocal(kind);}catch(e){window.__sc.errors.push('startCall '+kind+': '+e.name+' '+e.message);toast('Camera/mic/screen permission nahi mili: '+e.message);return;}
-  const callId='c'+Date.now().toString(36)+Math.random().toString(36).slice(2,7);
+  try{stream=await getLocal(kind);}catch(e){SC.errors.push('startCall '+kind+': '+e.name+' '+e.message);toast('Camera/mic/screen permission nahi mili: '+e.message);return;}
+  const callId='c'+Date.now().toString(36)+randHex(4);
   call={callId,kind,participants:[...participants],peers:{},localStream:stream,state:'outgoing',host:true};
-  window.__sc.call={callId,kind,participants};
+  if(kind==='watch')watchPeer=participants[0]||null; // host side previously never set -> sync never sent
+  SC.call={callId,kind,participants};
   showCall(kind==='group'?'Group Call':kind+' call');
   videoBox('me','Main',stream,true);
   const members=[me.username,...participants];
@@ -331,12 +392,13 @@ async function startCall(participants,kind){
 function showCall(title){$('callCard').style.display='block';$('callTitle').textContent=title;$('incoming').style.display='none';}
 async function acceptIncoming(){
   if(!incoming)return;
-  const inv=incoming;incoming=null;window.__sc.incoming=null;$('incoming').style.display='none';
+  const inv=incoming;incoming=null;SC.incoming=null;$('incoming').style.display='none';clearTimeout(incomingTimer);
   let stream;
   try{stream=await getLocal(inv.kind==='screen'?'audio':inv.kind);}
-  catch(e){window.__sc.errors.push('accept '+inv.kind+': '+e.name+' '+e.message);toast('Permission nahi mili: '+e.message);send({type:'call_decline',to:inv.from,callId:inv.callId});return;}
+  catch(e){SC.errors.push('accept '+inv.kind+': '+e.name+' '+e.message);toast('Permission nahi mili: '+e.message);send({type:'call_decline',to:inv.from,callId:inv.callId});return;}
   call={callId:inv.callId,kind:inv.kind,participants:inv.participants,peers:{},localStream:stream,state:'active',host:false};
-  window.__sc.call={callId:inv.callId,kind:inv.kind,participants:inv.participants};
+  if(inv.kind==='watch')watchPeer=inv.from;
+  SC.call={callId:inv.callId,kind:inv.kind,participants:inv.participants};
   showCall(inv.kind+' call');
   videoBox('me','Main',stream,true);
   for(const u of inv.participants)send({type:'call_accept',to:u,callId:inv.callId});
@@ -351,11 +413,20 @@ function endCall(notify=true){
   if(notify)for(const u of call.participants)send({type:'call_end',to:u,callId:call.callId});
   for(const pc of Object.values(call.peers))try{pc.close();}catch(e){}
   call.localStream.getTracks().forEach(t=>t.stop());
-  call=null;window.__sc.call=null;window.__sc.peerStates={};window.__sc.remoteTracks={};
-  incoming=null;window.__sc.incoming=null;$('incoming').style.display='none';
+  call=null;SC.call=null;SC.peerStates={};SC.remoteTracks={};watchPeer=null;clearTimeout(incomingTimer);
+  incoming=null;SC.incoming=null;$('incoming').style.display='none';
   $('videos').innerHTML='';$('callCard').style.display='none';
 }
 
+function removePeerFromCall(u,why){
+  if(!call)return;
+  const pc=call.peers[u];if(pc){try{pc.close();}catch(e){}delete call.peers[u];}
+  delete SC.peerStates[u];delete SC.remoteTracks[u];
+  const box=document.getElementById('vb-'+u);if(box)box.remove();
+  call.participants=call.participants.filter(x=>x!==u);
+  if(why)toast(why);
+  if(!call.participants.length)endCall(false);
+}
 // ---------- watch together ----------
 let watchPeer=null,watchApplying=false;
 $('watchFile').onchange=e=>{
@@ -367,33 +438,35 @@ for(const ev of ['play','pause','seeked']){
   $('watchVideo').addEventListener(ev,()=>{
     if(watchApplying||!watchPeer)return;
     const v=$('watchVideo');
-    send({type:'watch',to:watchPeer,action:ev==='seeked'?'seek':ev,time:v.currentTime,ts:Date.now()});
-    window.__sc.watchSent.push({action:ev,time:v.currentTime});
+    send({type:'watch',to:watchPeer,action:ev==='seeked'?'seek':ev,time:v.currentTime,pos:Math.round(v.currentTime*1000),ts:Date.now()});
+    SC.watchSent.push({action:ev,time:v.currentTime});
   });
 }
 function applyWatch(m){
   watchPeer=m.from;
   const v=$('watchVideo');watchApplying=true;
-  if(Math.abs(v.currentTime-(m.time||0))>1.2)v.currentTime=m.time||0;
+  const tSec=typeof m.time==='number'?m.time:(m.pos||0)/1000; // accept sec (web) or ms (Android)
+  m.time=tSec;
+  if(Math.abs(v.currentTime-tSec)>1.2)v.currentTime=tSec;
   if(m.action==='play')v.play().catch(()=>{});
   if(m.action==='pause')v.pause();
   setTimeout(()=>watchApplying=false,400);
-  window.__sc.watchLog.push({action:m.action,time:m.time,from:m.from});
+  SC.watchLog.push({action:m.action,time:m.time,from:m.from});
   $('watchState').textContent='Sync: '+m.action+' @ '+Math.round(m.time||0)+'s ('+(friends[m.from]?friends[m.from].nickname:m.from)+')';
 }
 
 // ---------- incoming frames ----------
 async function handle(m){
-  window.__sc.frames.push(m.type);
+  SC.frames.push(m.type);
   switch(m.type){
     case 'code_assigned':me.code=m.code;localStorage.setItem('sc_me',JSON.stringify(me));renderMe();toast('Naya code mila: '+m.code);break;
-    case 'hello_ack':setStatus('Online — code '+m.code+' register ho gaya',true);window.__sc.helloAck=m;break;
+    case 'hello_ack':setStatus('Online — code '+m.code+' register ho gaya',true);SC.helloAck=m;break;
     case 'request_delivered':$('reqResult').textContent='Request '+(m.nickname||'dost')+' tak pohanch gayi — accept ka intezaar karein.';toast('Request pohanch gayi');break;
     case 'request_result':
       $('reqResult').textContent=m.ok?(m.status==='delivered'?'Request '+(m.nickname||'dost')+' tak pohanch gayi — accept ka intezaar karein.':m.status==='queued-offline'?'Dost ('+(m.nickname||'')+') abhi offline hai — app khulte hi request mil jayegi.':m.queued?'Ye code server par abhi register nahi hua — dost ko pehle app/web khol kar Online karne ko kahein, aur code dobara check karein. Request queue mein hai.':'Request bhej di!')
         :'Request nahi gayi: '+({self:'ye aap ka apna code hai','already-friends':'pehle se dost hain',
           'already-requested':'request pehle se bheji hui hai','unknown-code':'code ghalat hai','circle-full':'circle full hai'}[m.reason]||m.reason);
-      window.__sc.lastRequestResult=m;break;
+      SC.lastRequestResult=m;break;
     case 'friend_request':
       requests[m.from.username]={nickname:m.from.nickname,code:m.from.code};
       saveRequests();renderRequests();toast('Nayi request: '+m.from.nickname);break;
@@ -402,16 +475,53 @@ async function handle(m){
       break;
     case 'friend_added':{
       const f=m.friend;
-      friends[f.username]={nickname:f.nickname,code:f.code,pub:f.pub,online:!!f.online};
+      {const prev=friends[f.username];
+       friends[f.username]={nickname:f.nickname,code:f.code,
+         pub:(prev&&prev.pub&&f.pub&&prev.pub!==f.pub)?prev.pub:(f.pub||(prev&&prev.pub)||null),
+         pendingPub:(prev&&prev.pub&&f.pub&&prev.pub!==f.pub)?f.pub:(prev&&prev.pendingPub)||null,
+         online:!!f.online};
+       if(friends[f.username].pendingPub)toast('⚠️ '+f.nickname+' ki security key badli hui hai — safety number check karein');}
       delete requests[f.username];
-      pendingOutCodes=pendingOutCodes.filter(c=>c!==f.code);savePendingOut();
+      pendingOutCodes=pendingOutCodes.filter(c=>c!==f.code);savePendingOut();renderOutgoing();
       saveFriends();saveRequests();renderFriends();renderRequests();
       toast('Dost add ho gaya: '+f.nickname);
       send({type:'key',to:f.username,pub:myKeys.pubB64,pubRaw:myKeys.pubRawB64});
       break;}
     case 'key':
-      if(friends[m.from]){friends[m.from].pub=m.pub;saveFriends();}
+      if(friends[m.from]){
+        const pinned=friends[m.from].pub;
+        if(pinned&&m.pub&&pinned!==m.pub){
+          // Pubkey pinning: a changed key may be MITM or a new phone.
+          // Keep the pinned key, warn loudly, never silently overwrite.
+          friends[m.from].pendingPub=m.pub;saveFriends();
+          toast('⚠️ '+(friends[m.from].nickname||m.from)+' ki security key BADAL gayi hai — safety number mila kar hi nayi key qabool karein');
+          SC.errors.push('key-changed '+m.from);
+        }else if(m.pub){friends[m.from].pub=m.pub;saveFriends();}
+      }
       break;
+    case 'friend_removed':
+      if(friends[m.username]){
+        toast((friends[m.username].nickname||m.username)+' ne aap ko dost list se hata diya');
+        delete friends[m.username];saveFriends();renderFriends();
+        if(activeChat===m.username){activeChat=null;$('chatWith').textContent='';$('chatLog').innerHTML='';}
+      }
+      break;
+    case 'typing':
+      if(activeChat===m.from){$('chatWith').textContent='— '+(friends[m.from]?friends[m.from].nickname:m.from)+' typing…';
+        clearTimeout(window._typingT);window._typingT=setTimeout(()=>{if(activeChat===m.from)$('chatWith').textContent='— '+(friends[m.from]?friends[m.from].nickname:m.from);},3000);}
+      break;
+    case 'expire':{
+      const el=document.querySelector('[data-mid="'+CSS.escape(m.id||'')+'"]');
+      if(el)el.remove();
+      break;}
+    case 'screenshot':
+      toast('📸 '+(friends[m.from]?friends[m.from].nickname:m.from)+' ne screenshot liya!');
+      break;
+    case 'request_declined':
+      pendingOutCodes=pendingOutCodes.filter(c=>c!==m.code);savePendingOut();renderOutgoing();
+      toast('Request decline ho gayi');
+      break;
+    case 'decline_result':break;
     case 'presence':
       if(friends[m.username]){friends[m.username].online=m.online;saveFriends();renderFriends();}
       break;
@@ -420,12 +530,12 @@ async function handle(m){
       let text='(encrypted message — key nahi mili)';
       if(f&&f.pub){try{text=await decryptFrom(f.pub,m.iv,m.ct);}catch(e){text='(decrypt fail)';}}
       activeChat=m.from;$('chatWith').textContent='— '+(f?f.nickname:m.from);
-      addMsg(text,false,(f?f.nickname:m.from));
-      window.__sc.messages.push({from:m.from,text});
+      addMsg(text,false,(f?f.nickname:m.from),m.id);
+      SC.messages.push({from:m.from,text});
       send({type:'read',to:m.from,id:m.id});
       break;}
-    case 'delivered':window.__sc.delivered.push(m.id);break;
-    case 'read':window.__sc.reads.push(m.id);break;
+    case 'delivered':SC.delivered.push(m.id);break;
+    case 'read':SC.reads.push(m.id);break;
     case 'call_invite':{
       if(call){send({type:'call_busy',to:m.from,callId:m.callId});break;}
       const members=(m.members||[]).filter(u=>u!==me.username);
@@ -434,7 +544,15 @@ async function handle(m){
       if(m.kind==='watch')watchPeer=m.from;
       $('incomingText').textContent='📞 '+(friends[m.from]?friends[m.from].nickname:m.from)+' ki '+(m.kind||'audio')+' call aa rahi hai';
       $('incoming').style.display='block';
-      window.__sc.incoming={from:m.from,kind:m.kind,callId:m.callId};
+      SC.incoming={from:m.from,kind:m.kind,callId:m.callId};
+      clearTimeout(incomingTimer);
+      incomingTimer=setTimeout(()=>{
+        if(incoming&&incoming.callId===m.callId){
+          send({type:'call_decline',to:m.from,callId:m.callId});
+          incoming=null;SC.incoming=null;$('incoming').style.display='none';
+          toast('Missed call — 45s mein jawab nahi diya');
+        }
+      },45000);
       break;}
     case 'call_accept':
       if(call&&m.callId===call.callId){
@@ -444,14 +562,14 @@ async function handle(m){
         else send({type:'rtc',to:m.from,callId:call.callId,data:{type:'offer_request'}});
       }
       break;
-    case 'call_decline':toast('Call decline ho gayi');if(call&&m.callId===call.callId)endCall(false);break;
-    case 'call_busy':toast('Dost busy hai');if(call&&m.callId===call.callId)endCall(false);break;
-    case 'call_unreachable':toast('Dost offline hai — call nahi ja sakti');if(call&&m.callId===call.callId)endCall(false);break;
-    case 'call_end':if(call&&m.callId===call.callId){toast('Call khatam');endCall(false);}break;
+    case 'call_decline':if(call&&m.callId===call.callId)removePeerFromCall(m.from,(friends[m.from]?friends[m.from].nickname:m.from)+' ne decline kar diya');break;
+    case 'call_busy':if(call&&m.callId===call.callId)removePeerFromCall(m.from,(friends[m.from]?friends[m.from].nickname:m.from)+' busy hai');break;
+    case 'call_unreachable':if(call&&m.callId===call.callId)removePeerFromCall(m.from||m.to,'Dost offline hai — call nahi ja sakti');break;
+    case 'call_end':if(call&&m.callId===call.callId)removePeerFromCall(m.from,call.participants.length>1?(friends[m.from]?friends[m.from].nickname:m.from)+' call se gaya':'Call khatam');break;
     case 'rtc':{
       if(!call||m.callId!==call.callId)break;
       const u=m.from,d=m.data||{};
-      if(d.type==='offer_request'){if(call.kind!=='group'||isOfferer(u))offerTo(u);break;}
+      if(d.type==='offer_request'){if(call.kind!=='group'||isOfferer(u))offerTo(u,!!d.iceRestart);break;}
       let pc=call.peers[u];if(!pc)pc=createPeer(u);
       if(d.type==='offer'){
         if(pc.signalingState!=='stable')break; // duplicate/glare offer ignore
@@ -486,7 +604,7 @@ $('saveNick').onclick=()=>{
 $('sendReq').onclick=()=>{
   const code=$('friendCode').value.trim();
   if(!/^\d{6}$/.test(code)){$('reqResult').textContent='6-digit code likhein.';return;}
-  if(!pendingOutCodes.includes(code)){pendingOutCodes.push(code);savePendingOut();}
+  if(!pendingOutCodes.includes(code)){pendingOutCodes.push(code);savePendingOut();renderOutgoing();}
   send({type:'friend_request',code});
   $('reqResult').textContent='Request bhej raha hai…';
 };
@@ -496,16 +614,21 @@ $('sendMsg').onclick=async()=>{
   const f=friends[activeChat];
   if(!f||!f.pub){toast('Dost ki key nahi mili abhi');return;}
   const {iv,ct}=await encryptFor(f.pub,text);
-  const id='m'+Date.now().toString(36)+Math.random().toString(36).slice(2,6);
+  const id='m'+Date.now().toString(36)+randHex(4);
   send({type:'msg',to:activeChat,id,iv,ct,ts:Date.now()});
-  addMsg(text,true,'Main');$('chatInput').value='';
-  window.__sc.sentMessages.push({to:activeChat,text,id});
+  addMsg(text,true,'Main',id);$('chatInput').value='';
+  SC.sentMessages.push({to:activeChat,text,id});
 };
 $('chatInput').addEventListener('keydown',e=>{if(e.key==='Enter')$('sendMsg').click();});
+let lastTypingSent=0;
+$('chatInput').addEventListener('input',()=>{
+  if(!activeChat||Date.now()-lastTypingSent<2500)return;
+  lastTypingSent=Date.now();send({type:'typing',to:activeChat});
+});
 $('acceptCall').onclick=acceptIncoming;
 $('declineCall').onclick=()=>{
   if(incoming)send({type:'call_decline',to:incoming.from,callId:incoming.callId});
-  incoming=null;$('incoming').style.display='none';window.__sc.incoming=null;
+  incoming=null;$('incoming').style.display='none';SC.incoming=null;clearTimeout(incomingTimer);watchPeer=null;
 };
 $('endCall').onclick=()=>endCall(true);
 $('muteBtn').onclick=e=>{
@@ -521,16 +644,17 @@ $('shareBtn').onclick=async()=>{
   try{
     const screen=await navigator.mediaDevices.getDisplayMedia({video:true,audio:true});
     const vt=screen.getVideoTracks()[0];
-    for(const pc of Object.values(call.peers)){
+    for(const [u,pc] of Object.entries(call.peers)){
       const sender=pc.getSenders().find(s=>s.track&&s.track.kind==='video');
-      if(sender)await sender.replaceTrack(vt);else pc.addTrack(vt,screen);
+      if(sender)await sender.replaceTrack(vt);
+      else{pc.addTrack(vt,screen);await offerTo(u);} // new m-line: renegotiate
     }
     const old=call.localStream.getVideoTracks()[0];
     if(old){call.localStream.removeTrack(old);old.stop();}
     call.localStream.addTrack(vt);
     videoBox('me','Main (screen)',call.localStream,true);
-    window.__sc.sharing=true;
-    vt.onended=()=>{window.__sc.sharing=false;};
+    SC.sharing=true;
+    vt.onended=()=>{SC.sharing=false;};
     toast('Screen share shuru');
   }catch(e){toast('Screen share permission nahi mili: '+e.message);}
 };
@@ -541,14 +665,9 @@ $('groupCallBtn').onclick=()=>{
   startCall(sel,'group');
 };
 
-// test hooks (automated verification reads these)
-window.__sc={online:false,me:()=>me,requests:[],friends:[],frames:[],messages:[],sentMessages:[],
-  delivered:[],reads:[],incoming:null,call:null,peerStates:{},remoteTracks:{},
-  watchLog:[],watchSent:[],sharing:false,lastRequestResult:null,errors:[],
-  setWatchPeer:u=>{watchPeer=u;},getCall:()=>call};
 
 (async()=>{
-  renderMe();renderFriends();renderRequests();
+  renderMe();renderFriends();renderRequests();renderOutgoing();
   await initKeys();
   connect();
 })();
