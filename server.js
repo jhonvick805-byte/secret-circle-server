@@ -132,6 +132,55 @@ function handleMessage(user, data) {
       }
       byCode.set(user.code, user.username);
       log(`hello: ${user.nickname} (@${user.username}, code ${user.code})`);
+      // State re-sync after a server restart/sleep: friendships and
+      // pending requests live only in memory, so clients declare what
+      // they have stored locally and the server rebuilds from that.
+      // Without this, an accept after a restart was silently dropped
+      // (pendingIn was empty) and the accepter's screen stayed stuck.
+      user.declaredFriends = new Set(Array.isArray(msg.friends) ? msg.friends.map(String) : []);
+      for (const name of user.declaredFriends) {
+        const other = users.get(name);
+        if (other && other !== user &&
+            (other.declaredFriends?.has(user.username) || other.friends.has(user.username) ||
+             other.pendingOut.has(user.username))) {
+          user.friends.add(name);
+          other.friends.add(user.username);
+          user.pendingIn.delete(name);
+          other.pendingOut.delete(user.username);
+        }
+      }
+      // Outgoing requests the client still waits on (by code): restore
+      // pendingIn on the target and nudge them with the request again.
+      const outCodes = Array.isArray(msg.pendingOutCodes) ? msg.pendingOutCodes.map(String) : [];
+      for (const code of outCodes) {
+        if (code === user.code) continue;
+        const targetName = byCode.get(code);
+        const target = targetName ? users.get(targetName) : null;
+        if (!target) {
+          const list = pendingByCode.get(code) || [];
+          if (!list.some(q => q.fromUsername === user.username) && list.length < 20) {
+            list.push({ fromUsername: user.username, ts: Date.now(),
+              from: { nickname: user.nickname, username: user.username, code: user.code } });
+            pendingByCode.set(code, list);
+          }
+          continue;
+        }
+        if (user.friends.has(target.username)) {
+          // Already friends (accept happened while we were away): resync.
+          const info = publicInfo(target);
+          info.online = isOnline(target);
+          info.lastSeen = isOnline(target) ? null : target.lastSeen;
+          send(user, { type: 'friend_added', friend: info });
+          continue;
+        }
+        if (!target.pendingIn.has(user.username)) {
+          target.pendingIn.add(user.username);
+          user.pendingOut.add(target.username);
+          deliverTo(target, { type: 'friend_request',
+            from: { nickname: user.nickname, username: user.username, code: user.code } });
+          log(`pendingOut re-sync: @${user.username} -> @${target.username}`);
+        }
+      }
       // Offline queue: requests sent to this code before owner ever connected.
       const queuedReqs = pendingByCode.get(user.code) || [];
       if (queuedReqs.length) {
@@ -191,9 +240,23 @@ function handleMessage(user, data) {
         log(`friend_request queued for offline code ${code}: @${user.username}`);
         return;
       }
-      if (user.friends.has(target.username)) return fail('already-friends');
+      if (user.friends.has(target.username)) {
+        // Resync the sender's UI instead of leaving it stuck waiting.
+        const info = publicInfo(target);
+        info.online = isOnline(target);
+        info.lastSeen = isOnline(target) ? null : target.lastSeen;
+        send(user, { type: 'friend_added', friend: info });
+        return fail('already-friends');
+      }
       if (user.friends.size >= MAX_FRIENDS) return fail('circle-full');
-      if (target.pendingIn.has(user.username)) return fail('already-requested');
+      if (target.pendingIn.has(user.username)) {
+        // Nudge the target again — the first delivery may have been
+        // missed while their app was in the background.
+        deliverTo(target, { type: 'friend_request',
+          from: { nickname: user.nickname, username: user.username, code: user.code } });
+        send(user, { type: 'request_result', ok: true, already: true });
+        return;
+      }
       target.pendingIn.add(user.username);
       user.pendingOut.add(target.username);
       deliverTo(target, {
@@ -206,12 +269,36 @@ function handleMessage(user, data) {
     }
 
     case 'accept_request': {
-      // { username } — the requester's username. The accepter
-      // already adds the friend locally; the server tells the
-      // original requester with friend_added.
+      // { username, code, nickname } — the requester. Clients send the
+      // requester's code+nickname from the stored request so the accept
+      // still works after a server restart wiped pendingIn (the old
+      // code silently dropped such accepts and the UI stayed stuck).
       const requesterName = String(msg.username || '');
-      const requester = users.get(requesterName);
-      if (!requester || !user.pendingIn.has(requesterName)) return;
+      const reqCode = String(msg.code || '');
+      let requester = users.get(requesterName);
+      const proven = user.pendingIn.has(requesterName) ||
+        (requester && requester.pendingOut.has(user.username)) ||
+        (requester && reqCode && requester.code === reqCode) ||
+        (!requester && /^\d{6}$/.test(reqCode));
+      if (!requesterName || requesterName === user.username || !proven) {
+        send(user, { type: 'accept_result', ok: false, username: requesterName,
+          reason: 'request-not-found' });
+        log(`accept_request rejected: @${user.username} -> @${requesterName}`);
+        break;
+      }
+      if (!requester) {
+        // Requester has not connected since the restart: placeholder
+        // record so the friendship + queued friend_added survive
+        // until their next hello (carryover merges it).
+        requester = {
+          ws: null, nickname: String(msg.nickname || 'Friend').slice(0, 30),
+          username: requesterName, code: reqCode, pub: null, pubRaw: null,
+          friends: new Set(), pendingIn: new Set(), pendingOut: new Set(),
+          queue: [], lastSeen: null, declaredFriends: new Set(),
+        };
+        users.set(requesterName, requester);
+        if (!byCode.has(reqCode)) byCode.set(reqCode, requesterName);
+      }
       user.pendingIn.delete(requesterName);
       requester.pendingOut.delete(user.username);
       user.friends.add(requesterName);
@@ -222,10 +309,11 @@ function handleMessage(user, data) {
       deliverTo(requester, { type: 'friend_added', friend });
       // Accepter must ALSO get the requester in their friends list.
       const requesterInfo = publicInfo(requester);
+      if (!requesterInfo.nickname && msg.nickname) requesterInfo.nickname = String(msg.nickname);
       requesterInfo.online = isOnline(requester);
       requesterInfo.lastSeen = isOnline(requester) ? null : requester.lastSeen;
       send(user, { type: 'friend_added', friend: requesterInfo });
-      // The accepter also learns whether the requester is online.
+      send(user, { type: 'accept_result', ok: true, username: requesterName });
       send(user, {
         type: 'presence',
         username: requester.username,
@@ -241,6 +329,7 @@ function handleMessage(user, data) {
       const requester = users.get(requesterName);
       user.pendingIn.delete(requesterName);
       if (requester) requester.pendingOut.delete(user.username);
+      send(user, { type: 'decline_result', ok: true, username: requesterName });
       log(`decline_request: @${user.username} declined @${requesterName}`);
       break;
     }
@@ -344,7 +433,7 @@ const server = http.createServer((req, res) => {
     let online = 0;
     for (const u of users.values()) if (isOnline(u)) online += 1;
     res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ status: 'ok', online, users: users.size, reports, version: 4, features: ['web', 'chat', 'calls', 'screen-share', 'watch-together', 'group-5'] }));
+    res.end(JSON.stringify({ status: 'ok', online, users: users.size, reports, version: 5, features: ['web', 'chat', 'calls', 'screen-share', 'watch-together', 'group-5'] }));
   } else if (req.url === '/' || req.url === '/index.html') {
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-cache' });
     res.end(indexHtml());
@@ -369,6 +458,7 @@ wss.on('connection', (ws) => {
     pendingOut: new Set(),
     queue: [],
     lastSeen: null,
+    declaredFriends: new Set(),
   };
 
   ws.on('message', (data) => {

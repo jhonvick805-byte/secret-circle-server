@@ -123,7 +123,10 @@ if(!me){
   localStorage.setItem('sc_me',JSON.stringify(me));
 }
 let friends=JSON.parse(localStorage.getItem('sc_friends')||'{}'); // username -> {nickname,code,pub,online}
-let requests={}; // username -> {nickname,code}
+let requests=JSON.parse(localStorage.getItem('sc_requests')||'{}'); // username -> {nickname,code}
+let pendingOutCodes=JSON.parse(localStorage.getItem('sc_pending_out')||'[]'); // codes we requested, awaiting accept
+const saveRequests=()=>localStorage.setItem('sc_requests',JSON.stringify(requests));
+const savePendingOut=()=>localStorage.setItem('sc_pending_out',JSON.stringify(pendingOutCodes));
 let activeChat=null;
 const saveFriends=()=>localStorage.setItem('sc_friends',JSON.stringify(friends));
 
@@ -184,7 +187,8 @@ async function connect(){
   ws.onopen=()=>{
     clearTimeout(to);wsOpen=true;reconnectMs=1000;setStatus('Online',true);
     ws.send(JSON.stringify({type:'hello',nickname:me.nickname,username:me.username,code:me.code,
-      pub:myKeys.pubB64,pubRaw:myKeys.pubRawB64}));
+      pub:myKeys.pubB64,pubRaw:myKeys.pubRawB64,
+      friends:Object.keys(friends),pendingOutCodes}));
     while(sendQueue.length)ws.send(sendQueue.shift());
     window.__sc.online=true;
   };
@@ -212,9 +216,18 @@ function renderRequests(){
     d.querySelector('b').textContent=r.nickname;
     d.querySelector('span').textContent='code '+r.code;
     const a=document.createElement('button');a.textContent='✅ Accept';a.dataset.accept=u;
-    a.onclick=()=>{send({type:'accept_request',username:u});delete requests[u];renderRequests();};
+    a.onclick=()=>{
+      // Optimistic: dost foran list mein + chat page khul jaye, server
+      // friend_added se confirm karega. Pehle sirf server ke jawab par
+      // UI rukti thi aur restart ke baad screen stuck reh jati thi.
+      friends[u]={nickname:r.nickname,code:r.code,pub:(friends[u]||{}).pub||null,online:true};
+      delete requests[u];saveFriends();saveRequests();renderFriends();renderRequests();
+      activeChat=u;$('chatWith').textContent='— '+r.nickname;$('chatLog').innerHTML='';
+      toast('Dost add ho gaya: '+r.nickname+' — chat khul gayi hai');
+      send({type:'accept_request',username:u,code:r.code,nickname:r.nickname});
+    };
     const dec=document.createElement('button');dec.textContent='❌ Decline';dec.className='danger';dec.dataset.decline=u;
-    dec.onclick=()=>{send({type:'decline_request',username:u});delete requests[u];renderRequests();};
+    dec.onclick=()=>{send({type:'decline_request',username:u});delete requests[u];saveRequests();renderRequests();};
     d.append(a,dec);$('requests').append(d);
   }
   window.__sc.requests=Object.keys(requests);
@@ -381,11 +394,16 @@ async function handle(m){
       window.__sc.lastRequestResult=m;break;
     case 'friend_request':
       requests[m.from.username]={nickname:m.from.nickname,code:m.from.code};
-      renderRequests();toast('Nayi request: '+m.from.nickname);break;
+      saveRequests();renderRequests();toast('Nayi request: '+m.from.nickname);break;
+    case 'accept_result':
+      if(!m.ok)toast('Accept server tak nahi gaya — dost ko dobara request bhejne ko kahein');
+      break;
     case 'friend_added':{
       const f=m.friend;
       friends[f.username]={nickname:f.nickname,code:f.code,pub:f.pub,online:!!f.online};
-      delete requests[f.username];saveFriends();renderFriends();renderRequests();
+      delete requests[f.username];
+      pendingOutCodes=pendingOutCodes.filter(c=>c!==f.code);savePendingOut();
+      saveFriends();saveRequests();renderFriends();renderRequests();
       toast('Dost add ho gaya: '+f.nickname);
       send({type:'key',to:f.username,pub:myKeys.pubB64,pubRaw:myKeys.pubRawB64});
       break;}
@@ -466,6 +484,7 @@ $('saveNick').onclick=()=>{
 $('sendReq').onclick=()=>{
   const code=$('friendCode').value.trim();
   if(!/^\d{6}$/.test(code)){$('reqResult').textContent='6-digit code likhein.';return;}
+  if(!pendingOutCodes.includes(code)){pendingOutCodes.push(code);savePendingOut();}
   send({type:'friend_request',code});
   $('reqResult').textContent='Request bhej raha hai…';
 };
