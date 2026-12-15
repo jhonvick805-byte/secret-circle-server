@@ -190,7 +190,8 @@ async function safetyNumber(peerPubB64){
   return digits.slice(0,30).replace(/(\d{5})(?=\d)/g,'$1 ');
 }
 // ---------- signaling ----------
-let ws=null,wsOpen=false,reconnectMs=1000;
+let ws=null,wsOpen=false,reconnectMs=1000,connectStart=0;
+setInterval(()=>{if(connectStart&&!SC.helloAck){const e=$('status');if(e&&/ho raha/.test(e.textContent))e.textContent=e.textContent.replace(/ \(\d+s\)$/,'')+' ('+Math.round((Date.now()-connectStart)/1000)+'s)';}},1000);
 const sendQueue=[];
 function send(obj){
   const s=JSON.stringify(obj);
@@ -198,24 +199,31 @@ function send(obj){
 }
 function setStatus(t,ok){const e=$('status');e.textContent=t;e.className='pill '+(ok?'ok':'bad');}
 async function connect(){
-  setStatus('Server jag raha hai…',false);
-  try{await fetch('/health');}catch(e){}
+  if(!connectStart)connectStart=Date.now();
+  setStatus('Connect ho raha hai…',false);
+  // v8: health ping side mein, 4s timeout — pehle bina timeout await tha,
+  // health atke to "Server jag raha hai…" par hamesha ruk jata tha aur
+  // WebSocket try hi nahi hota tha.
+  try{const ac=new AbortController();setTimeout(()=>ac.abort(),4000);
+    fetch('/health',{signal:ac.signal}).catch(()=>{});}catch(e){}
   const proto=location.protocol==='https:'?'wss:':'ws:';
   ws=new WebSocket(proto+'//'+location.host);
   const myWs=ws;
-  const to=setTimeout(()=>{if(myWs.readyState!==1){try{myWs.close();}catch(e){}}},20000);
+  const to=setTimeout(()=>{if(myWs.readyState!==1){setStatus('Server se connect nahi hua — dobara try ho raha hai…',false);try{myWs.close();}catch(e){}}},15000);
   ws.onopen=()=>{
     clearTimeout(to);wsOpen=true;reconnectMs=1000;setStatus('Connect ho gaya — register ho raha hai…',false);
     ws.send(JSON.stringify({type:'hello',nickname:me.nickname,username:me.username,code:me.code,
       pub:myKeys.pubB64,pubRaw:myKeys.pubRawB64,
       friends:Object.keys(friends),pendingOutCodes}));
     while(sendQueue.length)ws.send(sendQueue.shift());
-    SC.online=true;
+    SC.online=false; // Online sirf hello_ack ke baad
+    // v8: hello_ack 12s mein na aye to band kar ke fresh connect.
+    setTimeout(()=>{if(ws===myWs&&!SC.helloAck){setStatus('Server ne jawab nahi diya — dobara connect ho raha hai…',false);try{myWs.close();}catch(e){}}},12000);
   };
   ws.onmessage=ev=>{try{handle(JSON.parse(ev.data));}catch(e){console.error(e);}};
   ws.onclose=()=>{
     if(ws!==myWs)return;
-    wsOpen=false;SC.online=false;
+    wsOpen=false;SC.online=false;SC.helloAck=null;
     setStatus('Connection toot gaya — dobara connect ho raha hai…',false);
     setTimeout(connect,reconnectMs);reconnectMs=Math.min(30000,reconnectMs*2);
   };
@@ -460,7 +468,7 @@ async function handle(m){
   SC.frames.push(m.type);
   switch(m.type){
     case 'code_assigned':me.code=m.code;localStorage.setItem('sc_me',JSON.stringify(me));renderMe();toast('Naya code mila: '+m.code);break;
-    case 'hello_ack':setStatus('Online — code '+m.code+' register ho gaya',true);SC.helloAck=m;break;
+    case 'hello_ack':SC.online=true;connectStart=0;setStatus('Online — code '+m.code+' register ho gaya',true);SC.helloAck=m;break;
     case 'request_delivered':$('reqResult').textContent='Request '+(m.nickname||'dost')+' tak pohanch gayi — accept ka intezaar karein.';toast('Request pohanch gayi');break;
     case 'request_result':
       $('reqResult').textContent=m.ok?(m.status==='delivered'?'Request '+(m.nickname||'dost')+' tak pohanch gayi — accept ka intezaar karein.':m.status==='queued-offline'?'Dost ('+(m.nickname||'')+') abhi offline hai — app khulte hi request mil jayegi.':m.queued?'Ye code server par abhi register nahi hua — dost ko pehle app/web khol kar Online karne ko kahein, aur code dobara check karein. Request queue mein hai.':'Request bhej di!')
